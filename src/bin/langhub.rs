@@ -31,6 +31,8 @@ enum Command {
     Db,
     /// Connect and ensure tables exist.
     Init,
+    /// Rewrite string ids into record links on existing rows.
+    Migrate,
     Language {
         #[command(subcommand)]
         cmd: LanguageCmd,
@@ -112,6 +114,19 @@ fn main() -> ExitCode {
     }
 }
 
+fn print_migrate(store: &Store) -> Result<()> {
+    let report = store.migrate_links_blocking()?;
+    println!("migrated record links");
+    println!("{report}");
+    for line in store.link_probe_blocking()? {
+        println!("  {line}");
+    }
+    if !report.unresolved.is_empty() {
+        anyhow::bail!("unresolved links remain");
+    }
+    Ok(())
+}
+
 fn print_comment_posted(c: &Comment) {
     let path = c.path.as_deref().unwrap_or("-");
     println!("comment {} on {}  rev:{}  {path}", c.id, c.slp_id, c.rev_n);
@@ -179,8 +194,15 @@ fn run() -> Result<ExitCode> {
             }
         },
         Command::Init => {
-            let _ = require_store(&root)?;
+            let store = require_store(&root)?;
+            let report = store.migrate_links_blocking()?;
             println!("hub schema ready at {}", root.display());
+            println!("{report}");
+            Ok(ExitCode::SUCCESS)
+        }
+        Command::Migrate => {
+            let store = require_store(&root)?;
+            print_migrate(&store)?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Language { cmd } => match cmd {

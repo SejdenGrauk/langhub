@@ -256,6 +256,39 @@ async fn signin_remote(db: &Surreal<Any>, settings: &DbSettings) -> Result<(), P
     .map_err(ProposalError::from_db)
 }
 
+/// Counts after rewriting string ids into record links.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LinkReport {
+    pub slp: usize,
+    pub revision: usize,
+    pub comment: usize,
+    pub comment_pinned: usize,
+    pub event: usize,
+    pub branch: usize,
+    pub snapshot: usize,
+    pub unresolved: Vec<String>,
+}
+
+impl std::fmt::Display for LinkReport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "slp {}  revision {}  comment {} (pinned {})  event {}  branch {}  snapshot {}",
+            self.slp,
+            self.revision,
+            self.comment,
+            self.comment_pinned,
+            self.event,
+            self.branch,
+            self.snapshot
+        )?;
+        for u in &self.unresolved {
+            write!(f, "\n  unresolved: {u}")?;
+        }
+        Ok(())
+    }
+}
+
 pub struct Store {
     db: Surreal<Any>,
 }
@@ -282,21 +315,99 @@ impl Store {
             .query(schema::INIT)
             .await
             .map_err(ProposalError::from_db)?;
+        self.migrate_links().await?;
+        Ok(())
+    }
+
+    /// Rewrite every table's foreign keys as record links and pin
+    /// pre-versioning comments onto a numbered revision.
+    pub async fn migrate_links(&self) -> Result<LinkReport, ProposalError> {
         self.db
             .query(schema::RELINK)
             .await
             .map_err(ProposalError::from_db)?;
+        self.relink_snapshots().await?;
         self.number_revisions().await?;
+        let comment_pinned = self.pin_comments_to_revisions().await?;
+        self.ensure_language_rows().await?;
+        let mut report = self.link_counts().await?;
+        report.comment_pinned = comment_pinned;
+        report.unresolved = self.unresolved_links().await?;
+        Ok(report)
+    }
+
+    pub fn migrate_links_blocking(&self) -> Result<LinkReport, ProposalError> {
+        block_on(self.migrate_links())
+    }
+
+    async fn query_rows(&self, sql: &str) -> Result<Vec<serde_json::Value>, ProposalError> {
+        let mut resp = self.db.query(sql).await.map_err(ProposalError::from_db)?;
+        resp.take(0).map_err(ProposalError::from_db)
+    }
+
+    async fn count_table(&self, table: &str) -> Result<usize, ProposalError> {
+        let sql = format!("SELECT count() FROM {table} GROUP ALL");
+        let rows = self.query_rows(&sql).await?;
+        Ok(rows
+            .first()
+            .and_then(|r| r.get("count").or_else(|| r.get("count()")))
+            .and_then(|v| v.as_u64().or_else(|| v.as_i64().map(|n| n as u64)))
+            .unwrap_or(0) as usize)
+    }
+
+    async fn link_counts(&self) -> Result<LinkReport, ProposalError> {
+        Ok(LinkReport {
+            slp: self.count_table("slp").await?,
+            revision: self.count_table("revision").await?,
+            comment: self.count_table("comment").await?,
+            comment_pinned: 0,
+            event: self.count_table("event").await?,
+            branch: self.count_table("branch").await?,
+            snapshot: self.count_table("snapshot").await?,
+            unresolved: Vec::new(),
+        })
+    }
+
+    async fn relink_snapshots(&self) -> Result<(), ProposalError> {
+        let rows = self
+            .query_rows("SELECT meta::id(id) AS id, language, branch FROM snapshot")
+            .await?;
+        for row in rows {
+            let id = discussion::record_key(row.get("id").unwrap_or(&serde_json::Value::Null))
+                .unwrap_or_default();
+            let language =
+                discussion::record_key(row.get("language").unwrap_or(&serde_json::Value::Null))
+                    .unwrap_or_default();
+            let branch =
+                discussion::record_key(row.get("branch").unwrap_or(&serde_json::Value::Null))
+                    .unwrap_or_default();
+            if id.is_empty() || language.is_empty() || branch.is_empty() {
+                continue;
+            }
+            let branch_id = format!("{language}:{branch}");
+            self.db
+                .query(
+                    r#"
+                    UPDATE type::record('snapshot', $id) SET
+                        language_ref = type::record('language', $language),
+                        branch_ref = type::record('branch', $branch_id)
+                    "#,
+                )
+                .bind(("id", id))
+                .bind(("language", language))
+                .bind(("branch_id", branch_id))
+                .await
+                .map_err(ProposalError::from_db)?;
+        }
         Ok(())
     }
 
     async fn number_revisions(&self) -> Result<(), ProposalError> {
-        let mut resp = self
-            .db
-            .query("SELECT meta::id(id) AS id, slp_id, n, at FROM revision ORDER BY at ASC")
-            .await
-            .map_err(ProposalError::from_db)?;
-        let rows: Vec<serde_json::Value> = resp.take(0).map_err(ProposalError::from_db)?;
+        let rows = self
+            .query_rows(
+                "SELECT meta::id(id) AS id, slp_id, meta::id(slp) AS slp_link, n, at FROM revision ORDER BY at ASC",
+            )
+            .await?;
         let mut by_slp: std::collections::BTreeMap<String, Vec<(String, i64)>> =
             std::collections::BTreeMap::new();
         for row in rows {
@@ -308,8 +419,12 @@ impl Store {
             let slp_id = row
                 .get("slp_id")
                 .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .or_else(|| {
+                    discussion::record_key(row.get("slp_link").unwrap_or(&serde_json::Value::Null))
+                })
+                .unwrap_or_default();
             let n = row.get("n").and_then(|v| v.as_i64()).unwrap_or(0);
             by_slp.entry(slp_id).or_default().push((id, n));
         }
@@ -334,6 +449,147 @@ impl Store {
             }
         }
         Ok(())
+    }
+
+    async fn pin_comments_to_revisions(&self) -> Result<usize, ProposalError> {
+        let rows = self
+            .query_rows(
+                r#"
+                SELECT
+                    meta::id(id) AS id,
+                    slp_id,
+                    revision_id,
+                    rev_n,
+                    at
+                FROM comment
+                "#,
+            )
+            .await?;
+        let mut pinned = 0usize;
+        for row in rows {
+            let id = discussion::record_key(row.get("id").unwrap_or(&serde_json::Value::Null))
+                .unwrap_or_default();
+            let slp_id = row
+                .get("slp_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let has_rev = row
+                .get("revision_id")
+                .and_then(|v| discussion::record_key(v))
+                .filter(|s| !s.is_empty())
+                .is_some()
+                && row.get("rev_n").and_then(|v| v.as_i64()).unwrap_or(0) > 0;
+            if id.is_empty() || slp_id.is_empty() || has_rev {
+                continue;
+            }
+            let hist = self.history(&slp_id).await?;
+            if hist.is_empty() {
+                continue;
+            }
+            let at = display_ts(row.get("at").unwrap_or(&serde_json::Value::Null));
+            let rev = hist
+                .iter()
+                .rev()
+                .find(|r| display_ts(&r.at) <= at)
+                .unwrap_or(&hist[0]);
+            self.db
+                .query(
+                    r#"
+                    UPDATE type::record('comment', $id) SET
+                        revision = type::record('revision', $rev_id),
+                        revision_id = $rev_id,
+                        rev_n = $rev_n
+                    "#,
+                )
+                .bind(("id", id))
+                .bind(("rev_id", rev.id.clone()))
+                .bind(("rev_n", rev.n))
+                .await
+                .map_err(ProposalError::from_db)?;
+            pinned += 1;
+        }
+        Ok(pinned)
+    }
+
+    async fn ensure_language_rows(&self) -> Result<(), ProposalError> {
+        let mut ids = std::collections::BTreeSet::new();
+        for p in self.list().await? {
+            if !p.meta.language.is_empty() {
+                ids.insert(p.meta.language);
+            }
+        }
+        let snaps = self.query_rows("SELECT language FROM snapshot").await?;
+        for row in snaps {
+            if let Some(lang) =
+                discussion::record_key(row.get("language").unwrap_or(&serde_json::Value::Null))
+            {
+                if !lang.is_empty() {
+                    ids.insert(lang);
+                }
+            }
+        }
+        let existing: std::collections::HashSet<String> = self
+            .list_languages()
+            .await?
+            .into_iter()
+            .map(|l| l.id)
+            .collect();
+        for id in ids {
+            if existing.contains(&id) {
+                continue;
+            }
+            self.upsert_language(&LanguageInfo {
+                id: id.clone(),
+                name: id,
+                description: String::new(),
+            })
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn unresolved_links(&self) -> Result<Vec<String>, ProposalError> {
+        let mut out = Vec::new();
+        for row in self
+            .query_rows("SELECT meta::id(id) AS id, slp_id, slp FROM comment")
+            .await?
+        {
+            let id = discussion::record_key(row.get("id").unwrap_or(&serde_json::Value::Null))
+                .unwrap_or_default();
+            let slp = discussion::record_key(row.get("slp").unwrap_or(&serde_json::Value::Null))
+                .or_else(|| {
+                    row.get("slp_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            if slp.is_empty() {
+                out.push(format!("comment {id}: no slp link"));
+            }
+        }
+        for row in self
+            .query_rows("SELECT meta::id(id) AS id, slp_id, slp, n FROM revision")
+            .await?
+        {
+            let id = discussion::record_key(row.get("id").unwrap_or(&serde_json::Value::Null))
+                .unwrap_or_default();
+            let slp = discussion::record_key(row.get("slp").unwrap_or(&serde_json::Value::Null))
+                .or_else(|| {
+                    row.get("slp_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string)
+                })
+                .unwrap_or_default();
+            let n = row.get("n").and_then(|v| v.as_i64()).unwrap_or(0);
+            if slp.is_empty() {
+                out.push(format!("revision {id}: no slp link"));
+            }
+            if n <= 0 {
+                out.push(format!("revision {id}: no n"));
+            }
+        }
+        Ok(out)
     }
 
     pub async fn open_memory() -> Result<Self, ProposalError> {
@@ -1076,13 +1332,65 @@ impl Store {
         block_on(self.list_languages())
     }
 
+    /// Sample traversals so a migrate can prove record links resolve.
+    pub async fn link_probe(&self) -> Result<Vec<String>, ProposalError> {
+        let mut lines = Vec::new();
+        for row in self
+            .query_rows(
+                "SELECT slp_id, slp.title AS title, rev_n, at FROM comment ORDER BY at ASC LIMIT 20",
+            )
+            .await?
+        {
+            let slp_id = row.get("slp_id").and_then(|v| v.as_str()).unwrap_or("?");
+            let title = row.get("title").and_then(|v| v.as_str()).unwrap_or("(unresolved)");
+            let rev = row.get("rev_n").and_then(|v| v.as_i64()).unwrap_or(0);
+            lines.push(format!("comment {slp_id} rev:{rev} → {title}"));
+        }
+        for row in self
+            .query_rows(
+                "SELECT language, language_ref.name AS name, branch, branch_ref.head AS head FROM snapshot",
+            )
+            .await?
+        {
+            let language = discussion::record_key(
+                row.get("language").unwrap_or(&serde_json::Value::Null),
+            )
+            .unwrap_or_else(|| "?".into());
+            let name = row.get("name").and_then(|v| v.as_str()).unwrap_or("(unresolved)");
+            let branch = discussion::record_key(
+                row.get("branch").unwrap_or(&serde_json::Value::Null),
+            )
+            .unwrap_or_else(|| "?".into());
+            let head = row.get("head").and_then(|v| v.as_str()).unwrap_or("(unresolved)");
+            lines.push(format!("snapshot {language}/{branch} → lang:{name} head:{head}"));
+        }
+        for row in self
+            .query_rows(
+                "SELECT meta::id(id) AS id, language_ref.name AS lang FROM slp ORDER BY id ASC",
+            )
+            .await?
+        {
+            let id = discussion::record_key(row.get("id").unwrap_or(&serde_json::Value::Null))
+                .unwrap_or_else(|| "?".into());
+            let lang = row
+                .get("lang")
+                .and_then(|v| v.as_str())
+                .unwrap_or("(unresolved)");
+            lines.push(format!("slp {id} → language:{lang}"));
+        }
+        Ok(lines)
+    }
+
+    pub fn link_probe_blocking(&self) -> Result<Vec<String>, ProposalError> {
+        block_on(self.link_probe())
+    }
+
     #[cfg(test)]
     pub(crate) async fn query_json(
         &self,
         sql: &str,
     ) -> Result<Vec<serde_json::Value>, ProposalError> {
-        let mut resp = self.db.query(sql).await.map_err(ProposalError::from_db)?;
-        resp.take(0).map_err(ProposalError::from_db)
+        self.query_rows(sql).await
     }
 }
 

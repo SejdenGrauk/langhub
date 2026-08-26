@@ -6,9 +6,15 @@
 //!
 //! # Record links (no RELATE)
 //!
-//! Graph edges are fields on the document, never `RELATE`. Natural keys
-//! (`slp_id`, `language`, `branch`) stay strings so existing queries keep
-//! working. Each foreign key also has a record field:
+//! `RELATE` would make a graph edge table (`in` / `out`) per relationship.
+//! This hub is a document store: an SLP is the change package, a comment
+//! *belongs to* an SLP + revision, `requires` is a field the prover reads
+//! on that document. Record fields (`type::record`) are foreign keys you
+//! can still traverse (`comment.slp.title`) without splitting the row
+//! across edge tables.
+//!
+//! Natural keys (`slp_id`, `language`, `branch`) stay strings so existing
+//! queries keep working. Each foreign key also has a record field:
 //!
 //! | Table      | Record fields                                              | Points at                          |
 //! | ---------- | ---------------------------------------------------------- | ---------------------------------- |
@@ -35,22 +41,29 @@ DEFINE TABLE IF NOT EXISTS branch SCHEMALESS;
 DEFINE TABLE IF NOT EXISTS snapshot SCHEMALESS;
 "#;
 
-/// Promote string ids written by older hubs into record links.
+/// Rewrite natural-key strings into record links. Idempotent; run on
+/// every connect so a hub that predates the link fields is brought up
+/// to date, not only rows whose link field is still NONE.
 pub const RELINK: &str = r#"
-UPDATE comment SET slp = type::record('slp', slp_id)
-    WHERE slp = NONE AND slp_id != NONE;
+UPDATE slp SET
+    language_ref = type::record('language', language),
+    requires_ref = IF type::is_array(requires) THEN array::map(requires, |$x| type::record('slp', $x)) ELSE [] END,
+    supersedes_ref = IF type::is_array(supersedes) THEN array::map(supersedes, |$x| type::record('slp', $x)) ELSE [] END
+    WHERE language != NONE AND language != '';
 UPDATE revision SET slp = type::record('slp', slp_id)
-    WHERE slp = NONE AND slp_id != NONE;
+    WHERE slp_id != NONE AND slp_id != '';
 UPDATE event SET slp = type::record('slp', slp_id)
-    WHERE slp = NONE AND slp_id != NONE;
+    WHERE slp_id != NONE AND slp_id != '';
+UPDATE comment SET slp = type::record('slp', slp_id)
+    WHERE slp_id != NONE AND slp_id != '';
 UPDATE comment SET parent_ref = type::record('comment', parent)
-    WHERE parent_ref = NONE AND parent != NONE;
+    WHERE parent != NONE AND parent != '';
 UPDATE comment SET revision = type::record('revision', revision_id)
-    WHERE revision = NONE AND revision_id != NONE;
+    WHERE revision_id != NONE AND revision_id != '';
 UPDATE branch SET language_ref = type::record('language', language)
-    WHERE language_ref = NONE AND language != NONE;
+    WHERE language != NONE AND language != '';
 UPDATE snapshot SET language_ref = type::record('language', language)
-    WHERE language_ref = NONE AND language != NONE;
+    WHERE language != NONE AND language != '';
 "#;
 
 /// `slp` — one language-change proposal (`Proposal`).

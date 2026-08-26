@@ -19,7 +19,7 @@ use std::path::PathBuf;
 pub use discussion::{comment_threads, Comment, CommentOpts, Event, Revision};
 pub use hub::{BranchInfo, LanguageInfo, Snapshot};
 pub use index::{SpecAtom, SpecIndex};
-pub use store::{display_ts, find_config_root, load_dotenv, DbSettings, Store};
+pub use store::{display_ts, find_config_root, load_dotenv, DbSettings, LinkReport, Store};
 pub use version::{ChangeClass, LanguageVersion};
 
 use serde::{Deserialize, Serialize};
@@ -547,6 +547,116 @@ mod tests {
             .await
             .unwrap_err();
         assert!(err.to_string().contains("no comment"));
+    }
+
+    #[tokio::test]
+    async fn migrates_legacy_string_ids_to_record_links() {
+        let store = Store::open_memory().await.unwrap();
+        store
+            .query_json(
+                r#"
+                UPSERT type::record('slp', 'SLP-0000') CONTENT {
+                    title: 'Process',
+                    kind: 'process',
+                    author: 'test',
+                    created: '2026-08-26',
+                    disposition: 'accepted',
+                    requires: [],
+                    supersedes: [],
+                    owns: [],
+                    language: 'example',
+                    change: 'additive',
+                    delta: {},
+                    notes: 'legacy'
+                };
+                UPSERT type::record('slp', 'SLP-0001') CONTENT {
+                    title: 'Genesis',
+                    kind: 'kernel',
+                    author: 'test',
+                    created: '2026-08-26',
+                    disposition: 'accepted',
+                    requires: ['SLP-0000'],
+                    supersedes: [],
+                    owns: ['language:example'],
+                    language: 'example',
+                    change: 'generation',
+                    delta: {},
+                    notes: 'legacy'
+                };
+                CREATE revision SET
+                    slp_id = 'SLP-0001',
+                    kind = 'seed',
+                    author = 'test',
+                    note = 'old',
+                    at = time::now(),
+                    snapshot = { slp_id: 'SLP-0001', title: 'Genesis' };
+                CREATE comment SET
+                    slp_id = 'SLP-0001',
+                    author = 'test',
+                    body = 'legacy thread',
+                    at = time::now();
+                CREATE event SET
+                    slp_id = 'SLP-0001',
+                    kind = 'comment',
+                    at = time::now(),
+                    detail = {};
+                UPSERT type::record('language', 'example') CONTENT {
+                    name: 'Example',
+                    description: 'fixture'
+                };
+                UPSERT type::record('branch', 'example:main') CONTENT {
+                    language: 'example',
+                    name: 'main',
+                    head: '0.1.0'
+                };
+                UPSERT type::record('snapshot', 'example:main:0.1.0') CONTENT {
+                    language: 'example',
+                    branch: 'main',
+                    version: { identity: 'example', major: 0, minor: 1, patch: 0 },
+                    spec: {},
+                    gold: [],
+                    illformed: []
+                };
+                "#,
+            )
+            .await
+            .unwrap();
+
+        let report = store.migrate_links().await.unwrap();
+        assert_eq!(report.slp, 2);
+        assert!(report.revision >= 1);
+        assert_eq!(report.comment, 1);
+        assert_eq!(report.comment_pinned, 1);
+        assert!(report.unresolved.is_empty(), "{:?}", report.unresolved);
+
+        let hist = store.history("SLP-0001").await.unwrap();
+        assert_eq!(hist[0].n, 1);
+        assert!(!hist[0].id.is_empty());
+
+        let comments = store.comments("SLP-0001").await.unwrap();
+        assert_eq!(comments[0].rev_n, 1);
+        assert!(!comments[0].revision_id.is_empty());
+
+        let rows = store
+            .query_json("SELECT slp.title AS title FROM comment WHERE slp_id = 'SLP-0001'")
+            .await
+            .unwrap();
+        assert_eq!(rows[0]["title"], "Genesis");
+
+        let rows = store
+            .query_json(
+                "SELECT language_ref.name AS name, branch_ref.head AS head FROM snapshot WHERE language = 'example'",
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows[0]["name"], "Example");
+        assert_eq!(rows[0]["head"], "0.1.0");
+
+        let rows = store
+            .query_json("SELECT language_ref.name AS name FROM slp WHERE meta::id(id) = 'SLP-0001'")
+            .await
+            .unwrap();
+        assert_eq!(rows[0]["name"], "Example");
     }
 
     #[tokio::test]
