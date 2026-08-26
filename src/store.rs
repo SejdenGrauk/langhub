@@ -8,7 +8,9 @@ use surrealdb::engine::any::{self, Any};
 use surrealdb::opt::auth::{Database, Namespace, Root};
 use surrealdb::Surreal;
 
+use crate::discussion::{self, Comment, CommentOpts, Event, Revision};
 use crate::hub::{BranchInfo, LanguageInfo, Snapshot};
+use crate::pointer;
 use crate::rt::block_on;
 use crate::schema;
 use crate::{ChangeClass, Delta, Disposition, LanguageVersion, Meta, Proposal, ProposalError};
@@ -222,48 +224,10 @@ impl SlpDoc {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Comment {
-    #[serde(default)]
-    pub id: String,
-    pub slp_id: String,
-    pub parent: Option<String>,
-    pub author: String,
-    pub body: String,
-    #[serde(default)]
-    pub at: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Revision {
-    pub slp_id: String,
-    pub kind: String,
-    pub author: String,
-    #[serde(default)]
-    pub note: String,
-    #[serde(default)]
-    pub at: serde_json::Value,
-    #[serde(default)]
-    pub snapshot: serde_json::Value,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct Event {
-    pub slp_id: String,
-    pub kind: String,
-    #[serde(default)]
-    pub ok: Option<bool>,
-    #[serde(default)]
-    pub at: serde_json::Value,
-    #[serde(default)]
-    pub detail: serde_json::Value,
-}
-
 async fn signin_remote(db: &Surreal<Any>, settings: &DbSettings) -> Result<(), ProposalError> {
     let password = settings.password.clone().ok_or_else(|| {
         ProposalError::Message(
-            "remote SurrealDB requires a password (LANGHUB_DB_PASSWORD / SEJ_DB_PASSWORD)"
-                .into(),
+            "remote SurrealDB requires a password (LANGHUB_DB_PASSWORD / SEJ_DB_PASSWORD)".into(),
         )
     })?;
     let database = Database {
@@ -318,6 +282,57 @@ impl Store {
             .query(schema::INIT)
             .await
             .map_err(ProposalError::from_db)?;
+        self.db
+            .query(schema::RELINK)
+            .await
+            .map_err(ProposalError::from_db)?;
+        self.number_revisions().await?;
+        Ok(())
+    }
+
+    async fn number_revisions(&self) -> Result<(), ProposalError> {
+        let mut resp = self
+            .db
+            .query("SELECT meta::id(id) AS id, slp_id, n, at FROM revision ORDER BY at ASC")
+            .await
+            .map_err(ProposalError::from_db)?;
+        let rows: Vec<serde_json::Value> = resp.take(0).map_err(ProposalError::from_db)?;
+        let mut by_slp: std::collections::BTreeMap<String, Vec<(String, i64)>> =
+            std::collections::BTreeMap::new();
+        for row in rows {
+            let id = discussion::record_key(row.get("id").unwrap_or(&serde_json::Value::Null))
+                .unwrap_or_default();
+            if id.is_empty() {
+                continue;
+            }
+            let slp_id = row
+                .get("slp_id")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let n = row.get("n").and_then(|v| v.as_i64()).unwrap_or(0);
+            by_slp.entry(slp_id).or_default().push((id, n));
+        }
+        for revs in by_slp.values() {
+            let mut next = revs
+                .iter()
+                .map(|(_, n)| *n)
+                .filter(|n| *n > 0)
+                .max()
+                .unwrap_or(0);
+            for (id, n) in revs {
+                if *n > 0 {
+                    continue;
+                }
+                next += 1;
+                self.db
+                    .query("UPDATE type::record('revision', $id) SET n = $n")
+                    .bind(("id", id.clone()))
+                    .bind(("n", next))
+                    .await
+                    .map_err(ProposalError::from_db)?;
+            }
+        }
         Ok(())
     }
 
@@ -367,9 +382,9 @@ impl Store {
         slp_id: &str,
         author: &str,
         body: &str,
-        parent: Option<&str>,
-    ) -> Result<(), ProposalError> {
-        block_on(self.add_comment(slp_id, author, body, parent))
+        opts: CommentOpts<'_>,
+    ) -> Result<Comment, ProposalError> {
+        block_on(self.add_comment(slp_id, author, body, opts))
     }
 
     pub fn set_disposition_blocking(
@@ -419,9 +434,12 @@ impl Store {
                     created: $created,
                     disposition: $disposition,
                     requires: $requires,
+                    requires_ref: array::map($requires, |$x| type::record('slp', $x)),
                     supersedes: $supersedes,
+                    supersedes_ref: array::map($supersedes, |$x| type::record('slp', $x)),
                     owns: $owns,
                     language: $language,
+                    language_ref: type::record('language', $language),
                     change: $change,
                     delta: $delta,
                     notes: $notes
@@ -439,16 +457,22 @@ impl Store {
             .bind(("owns", doc.owns.clone()))
             .bind(("language", doc.language.clone()))
             .bind(("change", doc.change.as_str()))
-            .bind(("delta", serde_json::to_value(&doc.delta).unwrap_or_default()))
+            .bind((
+                "delta",
+                serde_json::to_value(&doc.delta).unwrap_or_default(),
+            ))
             .bind(("notes", doc.notes.clone()))
             .await
             .map_err(ProposalError::from_db)?;
 
+        let n = self.next_rev_n(&p.meta.id).await?;
         self.db
             .query(
                 r#"
                 CREATE revision SET
+                    slp = type::record('slp', $id),
                     slp_id = $id,
+                    n = $n,
                     kind = $rev_kind,
                     author = $rev_author,
                     note = $note,
@@ -457,6 +481,7 @@ impl Store {
                 "#,
             )
             .bind(("id", p.meta.id.clone()))
+            .bind(("n", n))
             .bind(("rev_kind", kind.to_string()))
             .bind(("rev_author", author.to_string()))
             .bind(("note", note.to_string()))
@@ -464,6 +489,11 @@ impl Store {
             .await
             .map_err(ProposalError::from_db)?;
         Ok(())
+    }
+
+    async fn next_rev_n(&self, slp_id: &str) -> Result<i64, ProposalError> {
+        let hist = self.history(slp_id).await?;
+        Ok(hist.iter().map(|r| r.n).max().unwrap_or(0) + 1)
     }
 
     pub async fn set_disposition(
@@ -494,56 +524,231 @@ impl Store {
         slp_id: &str,
         author: &str,
         body: &str,
-        parent: Option<&str>,
-    ) -> Result<(), ProposalError> {
-        if self.get(slp_id).await?.is_none() {
-            return Err(ProposalError::Message(format!("no proposal {slp_id}")));
+        opts: CommentOpts<'_>,
+    ) -> Result<Comment, ProposalError> {
+        if body.trim().is_empty() {
+            return Err(ProposalError::Message("comment body is empty".into()));
         }
-        self.db
-            .query(
-                r#"
-                CREATE comment SET
-                    slp_id = $slp_id,
-                    parent = $parent,
-                    author = $author,
-                    body = $body,
-                    at = time::now()
-                "#,
-            )
-            .bind(("slp_id", slp_id.to_string()))
-            .bind(("parent", parent.map(|s| s.to_string())))
-            .bind(("author", author.to_string()))
-            .bind(("body", body.to_string()))
-            .await
-            .map_err(ProposalError::from_db)?;
+        let proposal = self
+            .get(slp_id)
+            .await?
+            .ok_or_else(|| ProposalError::Message(format!("no proposal {slp_id}")))?;
+
+        let mut parent_id = opts.parent.map(str::to_string);
+        let mut path = opts.path.map(str::to_string);
+        let mut rev_n = opts.rev;
+        let mut inherited_quote: Option<String> = None;
+
+        if let Some(pid) = parent_id.clone() {
+            let parent = self
+                .comment_by_id(&pid)
+                .await?
+                .ok_or_else(|| ProposalError::Message(format!("no comment {pid}")))?;
+            if parent.slp_id != slp_id {
+                return Err(ProposalError::Message(format!(
+                    "comment {pid} is not on {slp_id}"
+                )));
+            }
+            if path.is_none() {
+                path = parent.path.clone();
+                inherited_quote = parent.quote.clone();
+            }
+            if rev_n.is_none() {
+                rev_n = Some(parent.rev_n);
+            }
+            parent_id = Some(parent.id);
+        }
+
+        let hist = self.history(slp_id).await?;
+        if hist.is_empty() {
+            return Err(ProposalError::Message(format!("{slp_id} has no revisions")));
+        }
+        let revision = match rev_n {
+            Some(n) => hist
+                .iter()
+                .find(|r| r.n == n)
+                .ok_or_else(|| ProposalError::Message(format!("no revision {n} on {slp_id}")))?,
+            None => hist.last().unwrap(),
+        };
+        let revision_id = revision.id.clone();
+        let rev_n = revision.n;
+
+        let mut quote = inherited_quote;
+        let stored_path = match path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(raw) => {
+                let canon = pointer::canonicalize(raw);
+                if quote.is_none() {
+                    let found = pointer::resolve(&revision.snapshot, &canon).ok_or_else(|| {
+                        ProposalError::Message(format!(
+                            "path `{raw}` not found on {slp_id} rev {rev_n}"
+                        ))
+                    })?;
+                    quote = Some(pointer::quote_value(found));
+                }
+                Some(canon)
+            }
+            None => None,
+        };
+
+        let mut resp = if let Some(pid) = parent_id.as_deref() {
+            self.db
+                .query(
+                    r#"
+                    CREATE comment SET
+                        slp = type::record('slp', $slp_id),
+                        slp_id = $slp_id,
+                        revision = type::record('revision', $rev_id),
+                        revision_id = $rev_id,
+                        parent = $parent,
+                        parent_ref = type::record('comment', $parent),
+                        rev_n = $rev_n,
+                        path = $path,
+                        quote = $quote,
+                        author = $author,
+                        body = $body,
+                        at = time::now()
+                    "#,
+                )
+                .bind(("slp_id", slp_id.to_string()))
+                .bind(("rev_id", revision_id.clone()))
+                .bind(("parent", pid.to_string()))
+                .bind(("rev_n", rev_n))
+                .bind(("path", stored_path.clone()))
+                .bind(("quote", quote.clone()))
+                .bind(("author", author.to_string()))
+                .bind(("body", body.to_string()))
+                .await
+                .map_err(ProposalError::from_db)?
+        } else {
+            self.db
+                .query(
+                    r#"
+                    CREATE comment SET
+                        slp = type::record('slp', $slp_id),
+                        slp_id = $slp_id,
+                        revision = type::record('revision', $rev_id),
+                        revision_id = $rev_id,
+                        parent = NONE,
+                        rev_n = $rev_n,
+                        path = $path,
+                        quote = $quote,
+                        author = $author,
+                        body = $body,
+                        at = time::now()
+                    "#,
+                )
+                .bind(("slp_id", slp_id.to_string()))
+                .bind(("rev_id", revision_id.clone()))
+                .bind(("rev_n", rev_n))
+                .bind(("path", stored_path.clone()))
+                .bind(("quote", quote.clone()))
+                .bind(("author", author.to_string()))
+                .bind(("body", body.to_string()))
+                .await
+                .map_err(ProposalError::from_db)?
+        };
+        let rows: Vec<serde_json::Value> = resp.take(0).map_err(ProposalError::from_db)?;
+        let mut created: Comment = decode_rows(rows)?
+            .into_iter()
+            .next()
+            .ok_or_else(|| ProposalError::Message("create comment returned no row".into()))?;
+        let current = serde_json::to_value(SlpDoc::from_proposal(&proposal)).unwrap_or_default();
+        discussion::mark_outdated(std::slice::from_mut(&mut created), &current);
+
         self.log_event(
             slp_id,
             "comment",
             None,
-            serde_json::json!({ "author": author }),
+            serde_json::json!({
+                "author": author,
+                "comment": created.id,
+                "path": stored_path,
+                "rev": rev_n,
+            }),
         )
         .await?;
-        Ok(())
+        Ok(created)
+    }
+
+    pub async fn comment_by_id(&self, id: &str) -> Result<Option<Comment>, ProposalError> {
+        let key = discussion::record_key(&serde_json::Value::String(id.to_string()))
+            .unwrap_or_else(|| id.to_string());
+        let mut resp = self
+            .db
+            .query(
+                r#"
+                SELECT
+                    meta::id(id) AS id,
+                    slp_id,
+                    revision_id,
+                    rev_n,
+                    parent,
+                    path,
+                    quote,
+                    author,
+                    body,
+                    at
+                FROM type::record('comment', $id)
+                "#,
+            )
+            .bind(("id", key))
+            .await
+            .map_err(ProposalError::from_db)?;
+        let rows: Vec<serde_json::Value> = resp.take(0).map_err(ProposalError::from_db)?;
+        Ok(decode_rows(rows)?.into_iter().next())
     }
 
     pub async fn comments(&self, slp_id: &str) -> Result<Vec<Comment>, ProposalError> {
         let mut resp = self
             .db
             .query(
-                "SELECT meta::id(id) AS id, slp_id, parent, author, body, at FROM comment WHERE slp_id = $id ORDER BY at ASC",
+                r#"
+                SELECT
+                    meta::id(id) AS id,
+                    slp_id,
+                    revision_id,
+                    rev_n,
+                    parent,
+                    path,
+                    quote,
+                    author,
+                    body,
+                    at
+                FROM comment
+                WHERE slp = type::record('slp', $id) OR slp_id = $id
+                ORDER BY at ASC
+                "#,
             )
             .bind(("id", slp_id.to_string()))
             .await
             .map_err(ProposalError::from_db)?;
         let rows: Vec<serde_json::Value> = resp.take(0).map_err(ProposalError::from_db)?;
-        decode_rows(rows)
+        let mut comments: Vec<Comment> = decode_rows(rows)?;
+        if let Some(p) = self.get(slp_id).await? {
+            let current = serde_json::to_value(SlpDoc::from_proposal(&p)).unwrap_or_default();
+            discussion::mark_outdated(&mut comments, &current);
+        }
+        Ok(comments)
     }
 
     pub async fn history(&self, slp_id: &str) -> Result<Vec<Revision>, ProposalError> {
         let mut resp = self
             .db
             .query(
-                "SELECT slp_id, kind, author, note, at, snapshot FROM revision WHERE slp_id = $id ORDER BY at ASC",
+                r#"
+                SELECT
+                    meta::id(id) AS id,
+                    slp_id,
+                    n,
+                    kind,
+                    author,
+                    note,
+                    at,
+                    snapshot
+                FROM revision
+                WHERE slp = type::record('slp', $id) OR slp_id = $id
+                ORDER BY at ASC
+                "#,
             )
             .bind(("id", slp_id.to_string()))
             .await
@@ -556,7 +761,11 @@ impl Store {
         let mut resp = self
             .db
             .query(
-                "SELECT slp_id, kind, ok, at, detail FROM event WHERE slp_id = $id ORDER BY at ASC",
+                r#"
+                SELECT slp_id, kind, ok, at, detail FROM event
+                WHERE slp = type::record('slp', $id) OR slp_id = $id
+                ORDER BY at ASC
+                "#,
             )
             .bind(("id", slp_id.to_string()))
             .await
@@ -576,6 +785,7 @@ impl Store {
             .query(
                 r#"
                 CREATE event SET
+                    slp = type::record('slp', $id),
                     slp_id = $id,
                     kind = $kind,
                     ok = $ok,
@@ -607,8 +817,7 @@ impl Store {
         let mut n = 0usize;
         for p in packages {
             if self.get(&p.meta.id).await?.is_none() {
-                self.upsert(p, &p.meta.author, "seed", "bootstrap")
-                    .await?;
+                self.upsert(p, &p.meta.author, "seed", "bootstrap").await?;
                 n += 1;
             }
         }
@@ -724,6 +933,7 @@ impl Store {
                 r#"
                 UPSERT type::record('branch', $id) CONTENT {
                     language: $language,
+                    language_ref: type::record('language', $language),
                     name: $name,
                     head: $head
                 }
@@ -740,12 +950,15 @@ impl Store {
 
     pub async fn put_snapshot(&self, snap: &Snapshot) -> Result<(), ProposalError> {
         let id = snap.id_key();
+        let branch_id = format!("{}:{}", snap.language, snap.branch);
         self.db
             .query(
                 r#"
                 UPSERT type::record('snapshot', $id) CONTENT {
                     language: $language,
+                    language_ref: type::record('language', $language),
                     branch: $branch,
+                    branch_ref: type::record('branch', $branch_id),
                     version: $version,
                     spec: $spec,
                     gold: $gold,
@@ -756,10 +969,17 @@ impl Store {
             .bind(("id", id))
             .bind(("language", snap.language.clone()))
             .bind(("branch", snap.branch.clone()))
-            .bind(("version", serde_json::to_value(&snap.version).unwrap_or_default()))
+            .bind(("branch_id", branch_id))
+            .bind((
+                "version",
+                serde_json::to_value(&snap.version).unwrap_or_default(),
+            ))
             .bind(("spec", snap.spec.clone()))
             .bind(("gold", serde_json::to_value(&snap.gold).unwrap_or_default()))
-            .bind(("illformed", serde_json::to_value(&snap.illformed).unwrap_or_default()))
+            .bind((
+                "illformed",
+                serde_json::to_value(&snap.illformed).unwrap_or_default(),
+            ))
             .await
             .map_err(ProposalError::from_db)?;
         let head = format!(
@@ -854,6 +1074,15 @@ impl Store {
 
     pub fn list_languages_blocking(&self) -> Result<Vec<LanguageInfo>, ProposalError> {
         block_on(self.list_languages())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn query_json(
+        &self,
+        sql: &str,
+    ) -> Result<Vec<serde_json::Value>, ProposalError> {
+        let mut resp = self.db.query(sql).await.map_err(ProposalError::from_db)?;
+        resp.take(0).map_err(ProposalError::from_db)
     }
 }
 

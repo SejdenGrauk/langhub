@@ -95,7 +95,10 @@ mod tests {
     #[test]
     fn bumps() {
         let v = LanguageVersion::new("demo", 0, 1, 0);
-        assert_eq!(v.bump(ChangeClass::Additive, "demo").to_string(), "demo@0.2.0");
+        assert_eq!(
+            v.bump(ChangeClass::Additive, "demo").to_string(),
+            "demo@0.2.0"
+        );
         assert_eq!(
             v.bump(ChangeClass::Incompatible, "demo").to_string(),
             "demo@1.0.0"

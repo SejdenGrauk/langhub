@@ -3,7 +3,10 @@ use std::process::ExitCode;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
-use langhub::{display_ts, find_config_root, DbSettings, Disposition, Store};
+use langhub::{
+    comment_threads, display_ts, find_config_root, Comment, CommentOpts, DbSettings, Disposition,
+    Store,
+};
 
 #[derive(Parser)]
 #[command(
@@ -59,7 +62,9 @@ enum SnapshotCmd {
 #[derive(Subcommand)]
 enum ProposalCmd {
     List,
-    Show { id: String },
+    Show {
+        id: String,
+    },
     Comment {
         id: String,
         #[arg(short, long)]
@@ -68,9 +73,19 @@ enum ProposalCmd {
         author: String,
         #[arg(long)]
         parent: Option<String>,
+        /// Path into the SLP (`delta.add_root.id=SAY`, `/notes`).
+        #[arg(long)]
+        path: Option<String>,
+        /// Pin to this revision number (default: latest, or inherit from --parent).
+        #[arg(long)]
+        rev: Option<i64>,
     },
-    Comments { id: String },
-    History { id: String },
+    Comments {
+        id: String,
+    },
+    History {
+        id: String,
+    },
     Accept {
         id: String,
         #[arg(long, default_value = "maintainer")]
@@ -95,6 +110,34 @@ fn main() -> ExitCode {
             ExitCode::from(1)
         }
     }
+}
+
+fn print_comment_posted(c: &Comment) {
+    let path = c.path.as_deref().unwrap_or("-");
+    println!("comment {} on {}  rev:{}  {path}", c.id, c.slp_id, c.rev_n);
+}
+
+fn print_comment_threads(comments: Vec<Comment>) {
+    for (root, replies) in comment_threads(comments) {
+        print_comment(&root, 0);
+        for r in replies {
+            print_comment(&r, 1);
+        }
+    }
+}
+
+fn print_comment(c: &Comment, depth: usize) {
+    let indent = "  ".repeat(depth);
+    let path = c.path.as_deref().unwrap_or("-");
+    let stale = if c.outdated { "  outdated" } else { "" };
+    println!(
+        "{indent}{}  rev:{}  {path}  {}  {}{stale}",
+        c.id,
+        c.rev_n,
+        display_ts(&c.at),
+        c.author
+    );
+    println!("{indent}  {}", c.body.replace('\n', " "));
 }
 
 fn require_store(root: &std::path::Path) -> Result<Store> {
@@ -155,7 +198,11 @@ fn run() -> Result<ExitCode> {
                 match store.get_snapshot_blocking(&language, &branch, None)? {
                     Some(snap) => {
                         println!("{}/{} {}", snap.language, snap.branch, snap.version);
-                        println!("gold: {}  ill-formed: {}", snap.gold.len(), snap.illformed.len());
+                        println!(
+                            "gold: {}  ill-formed: {}",
+                            snap.gold.len(),
+                            snap.illformed.len()
+                        );
                     }
                     None => bail!("no snapshot {language}/{branch}"),
                 }
@@ -205,26 +252,31 @@ fn run() -> Result<ExitCode> {
                     message,
                     author,
                     parent,
+                    path,
+                    rev,
                 } => {
-                    store.add_comment_blocking(&id, &author, &message, parent.as_deref())?;
-                    println!("commented on {id}");
+                    let c = store.add_comment_blocking(
+                        &id,
+                        &author,
+                        &message,
+                        CommentOpts {
+                            parent: parent.as_deref(),
+                            path: path.as_deref(),
+                            rev,
+                        },
+                    )?;
+                    print_comment_posted(&c);
                     Ok(ExitCode::SUCCESS)
                 }
                 ProposalCmd::Comments { id } => {
-                    for c in store.comments_blocking(&id)? {
-                        println!(
-                            "{}  {}  {}",
-                            display_ts(&c.at),
-                            c.author,
-                            c.body.replace('\n', " ")
-                        );
-                    }
+                    print_comment_threads(store.comments_blocking(&id)?);
                     Ok(ExitCode::SUCCESS)
                 }
                 ProposalCmd::History { id } => {
                     for r in store.history_blocking(&id)? {
                         println!(
-                            "{}  {:12}  {}  {}",
+                            "rev {:<3}  {}  {:12}  {}  {}",
+                            r.n,
                             display_ts(&r.at),
                             r.kind,
                             r.author,

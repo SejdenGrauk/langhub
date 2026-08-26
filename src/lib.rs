@@ -3,7 +3,9 @@
 //! Proposals, snapshots, branches, and versions. Not bound to any one
 //! language. A prover loads a snapshot and checks it.
 
+mod discussion;
 mod hub;
+mod pointer;
 mod rt;
 mod schema;
 pub mod store;
@@ -14,11 +16,10 @@ pub mod index;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 
+pub use discussion::{comment_threads, Comment, CommentOpts, Event, Revision};
 pub use hub::{BranchInfo, LanguageInfo, Snapshot};
 pub use index::{SpecAtom, SpecIndex};
-pub use store::{
-    display_ts, find_config_root, load_dotenv, Comment, DbSettings, Event, Revision, Store,
-};
+pub use store::{display_ts, find_config_root, load_dotenv, DbSettings, Store};
 pub use version::{ChangeClass, LanguageVersion};
 
 use serde::{Deserialize, Serialize};
@@ -418,14 +419,176 @@ mod tests {
         let p = sample();
         store.upsert(&p, "test", "seed", "bootstrap").await.unwrap();
         store
-            .add_comment("SLP-0001", "test", "hello", None)
+            .add_comment("SLP-0001", "test", "hello", CommentOpts::default())
             .await
             .unwrap();
         let comments = store.comments("SLP-0001").await.unwrap();
         assert_eq!(comments.len(), 1);
         let hist = store.history("SLP-0001").await.unwrap();
         assert!(!hist.is_empty());
+        assert_eq!(hist[0].n, 1);
+        assert!(!hist[0].id.is_empty());
         let listed = store.list().await.unwrap();
         assert!(listed.iter().any(|x| x.meta.id == "SLP-0001"));
+    }
+
+    #[tokio::test]
+    async fn comments_pin_to_path_and_revision() {
+        let store = Store::open_memory().await.unwrap();
+        let mut p = sample();
+        p.delta.add_root.push(AddRoot {
+            id: "SAY".into(),
+            form: "nat".into(),
+            gloss: "say".into(),
+        });
+        store.upsert(&p, "test", "seed", "bootstrap").await.unwrap();
+
+        let c = store
+            .add_comment(
+                "SLP-0001",
+                "alice",
+                "why nat not nad?",
+                CommentOpts {
+                    path: Some("delta.add_root.id=SAY.form"),
+                    ..CommentOpts::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(c.path.as_deref(), Some("/delta/add_root/id=SAY/form"));
+        assert_eq!(c.quote.as_deref(), Some("nat"));
+        assert_eq!(c.rev_n, 1);
+        assert!(!c.outdated);
+        assert!(!c.id.is_empty());
+        assert!(!c.revision_id.is_empty());
+
+        let reply = store
+            .add_comment(
+                "SLP-0001",
+                "bob",
+                "I like nat",
+                CommentOpts {
+                    parent: Some(&c.id),
+                    ..CommentOpts::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(reply.parent.as_deref(), Some(c.id.as_str()));
+        assert_eq!(reply.path, c.path);
+        assert_eq!(reply.quote, c.quote);
+        assert_eq!(reply.rev_n, 1);
+
+        p.delta.add_root[0].form = "nad".into();
+        store
+            .upsert(&p, "test", "edit", "rename form")
+            .await
+            .unwrap();
+        let hist = store.history("SLP-0001").await.unwrap();
+        assert_eq!(hist.len(), 2);
+        assert_eq!(hist[1].n, 2);
+
+        let listed = store.comments("SLP-0001").await.unwrap();
+        let threads = comment_threads(listed);
+        assert_eq!(threads.len(), 1);
+        assert!(threads[0].0.outdated);
+        assert_eq!(threads[0].1.len(), 1);
+        assert_eq!(threads[0].1[0].author, "bob");
+
+        let on_old = store
+            .add_comment(
+                "SLP-0001",
+                "alice",
+                "the original form",
+                CommentOpts {
+                    path: Some("/delta/add_root/id=SAY/form"),
+                    rev: Some(1),
+                    ..CommentOpts::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(on_old.rev_n, 1);
+        assert_eq!(on_old.quote.as_deref(), Some("nat"));
+        assert!(on_old.outdated);
+    }
+
+    #[tokio::test]
+    async fn comment_rejects_bad_path_and_parent() {
+        let store = Store::open_memory().await.unwrap();
+        store
+            .upsert(&sample(), "test", "seed", "bootstrap")
+            .await
+            .unwrap();
+        let err = store
+            .add_comment(
+                "SLP-0001",
+                "test",
+                "nope",
+                CommentOpts {
+                    path: Some("delta.add_root.0"),
+                    ..CommentOpts::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("not found"));
+
+        let err = store
+            .add_comment(
+                "SLP-0001",
+                "test",
+                "nope",
+                CommentOpts {
+                    parent: Some("missing"),
+                    ..CommentOpts::default()
+                },
+            )
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("no comment"));
+    }
+
+    #[tokio::test]
+    async fn record_links_are_traversable() {
+        let store = Store::open_memory().await.unwrap();
+        let mut p = sample();
+        p.meta.requires.push("SLP-0000".into());
+        store.upsert(&p, "test", "seed", "bootstrap").await.unwrap();
+        store
+            .add_comment("SLP-0001", "test", "hello", CommentOpts::default())
+            .await
+            .unwrap();
+        store
+            .upsert_language(&LanguageInfo {
+                id: "example".into(),
+                name: "Example".into(),
+                description: "fixture".into(),
+            })
+            .await
+            .unwrap();
+        store
+            .put_snapshot(&Snapshot {
+                language: "example".into(),
+                branch: "main".into(),
+                version: LanguageVersion::new("example", 0, 1, 0),
+                spec: serde_json::json!({}),
+                gold: vec![],
+                illformed: vec![],
+            })
+            .await
+            .unwrap();
+
+        let rows = store
+            .query_json("SELECT slp.title AS title FROM comment WHERE slp_id = 'SLP-0001'")
+            .await
+            .unwrap();
+        assert_eq!(rows[0]["title"], "Genesis");
+
+        let rows = store
+            .query_json("SELECT language_ref.name AS name FROM snapshot WHERE language = 'example'")
+            .await
+            .unwrap();
+        assert_eq!(rows[0]["name"], "Example");
     }
 }

@@ -16,8 +16,8 @@ Git holds hub code and your prover. The living spec lives in the database.
 | Table | Role |
 | --- | --- |
 | `slp` | Language-change proposal (meta + delta + notes) |
-| `revision` | Snapshot of an SLP after each write |
-| `comment` | Discussion thread on an SLP |
+| `revision` | Numbered snapshot of an SLP after each write (`n` 1-based, `slp` record link) |
+| `comment` | Discussion on an SLP: optional `path` into a revision, `parent` replies, record links to `slp` / `revision` |
 | `event` | try / apply / accept / comment |
 | `language` | Languages this hub hosts |
 | `branch` | Named line (`main`, experiments) → head version |
@@ -86,6 +86,9 @@ cargo run -- snapshot get my-lang main
 cargo run -- proposal list
 cargo run -- proposal show SLP-0001
 cargo run -- proposal comment SLP-0001 -m "…"
+cargo run -- proposal comment SLP-0001 -m "on the root" --path delta.add_root.id=SAY
+cargo run -- proposal comments SLP-0001
+cargo run -- proposal history SLP-0001
 ```
 
 `langhub` walks up from the current directory looking for `langhub.toml` or `.env`, or uses `--root` / `LANGHUB_ROOT`.
@@ -95,3 +98,7 @@ cargo run -- proposal comment SLP-0001 -m "…"
 `snapshot.spec` is opaque. Index SLP tags anywhere in it with `SpecIndex::from_json`. A typical atom is an object with an `"slp"` string field.
 
 The default `Delta` vocabulary (letters, roles, roots, slot values, gold, ill-formed) is a convenient change-package shape for slot-and-filler languages. Other families can leave those fields empty and put their own structure in `spec` plus comments on the SLP.
+
+## Comments
+
+`proposal comment` takes `--path` (part of the SLP document) and `--rev` (revision number from `proposal history`). Replies use `--parent`. Record links: `comment.slp` → `slp`, `comment.revision` → `revision`, `comment.parent_ref` → `comment`. Natural keys (`slp_id`, …) stay on the document so queries stay simple. Tables remain SCHEMALESS; extra `*_ref` fields are ignored on read.
