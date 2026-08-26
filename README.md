@@ -23,6 +23,8 @@ Git holds hub code and your prover. The living spec lives in the database.
 | `branch` | Named line (`main`, experiments) → head version |
 | `snapshot` | Spec JSON + corpus at one `(language, branch, version)` |
 | `lang:current` | Living identity + `major.minor.patch` |
+| `user` | Account (password hash stays in the store) |
+| `session` | Web login token |
 
 Tables are **SCHEMALESS**. Rust types in this crate are the type contract: extra DB fields are ignored on read; writes store the document the workbench understands.
 
@@ -92,6 +94,24 @@ cargo run -- proposal history SLP-0001
 ```
 
 `langhub` walks up from the current directory looking for `langhub.toml` or `.env`, or uses `--root` / `LANGHUB_ROOT`.
+
+## Web UI
+
+Public read; proposing and commenting require an account. First registered user is a maintainer.
+
+```text
+# terminal 1 — API (uses the same .env as the CLI)
+cargo run --bin langhub-web -- --root .
+
+# terminal 2 — Vite (proxies /api → :3000)
+cd web
+npm install
+npm run dev
+```
+
+Open http://localhost:5173. The UI is React + Tailwind + shadcn-style primitives in `web/src/components/ui` (`components.json` is in place so later `npx shadcn add …` works). Restyle by changing CSS variables in `web/src/index.css`.
+
+Production: `npm run build` in `web/`, then `langhub-web` serves `web/dist` and `/api`.
 
 ## Spec JSON
 

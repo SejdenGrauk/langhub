@@ -13,6 +13,7 @@ use crate::hub::{BranchInfo, LanguageInfo, Snapshot};
 use crate::pointer;
 use crate::rt::block_on;
 use crate::schema;
+use crate::user::{self, User, UserRow};
 use crate::{ChangeClass, Delta, Disposition, LanguageVersion, Meta, Proposal, ProposalError};
 use serde::de::DeserializeOwned;
 
@@ -1383,6 +1384,224 @@ impl Store {
 
     pub fn link_probe_blocking(&self) -> Result<Vec<String>, ProposalError> {
         block_on(self.link_probe())
+    }
+
+    pub async fn list_branches(
+        &self,
+        language: Option<&str>,
+    ) -> Result<Vec<BranchInfo>, ProposalError> {
+        let mut resp = if let Some(lang) = language {
+            self.db
+                .query(
+                    "SELECT language, name, head FROM branch WHERE language = $lang OR language_ref = type::record('language', $lang) ORDER BY name ASC",
+                )
+                .bind(("lang", lang.to_string()))
+                .await
+                .map_err(ProposalError::from_db)?
+        } else {
+            self.db
+                .query("SELECT language, name, head FROM branch ORDER BY language ASC, name ASC")
+                .await
+                .map_err(ProposalError::from_db)?
+        };
+        let rows: Vec<serde_json::Value> = resp.take(0).map_err(ProposalError::from_db)?;
+        let mut out = Vec::new();
+        for row in rows {
+            let language =
+                discussion::record_key(row.get("language").unwrap_or(&serde_json::Value::Null))
+                    .unwrap_or_default();
+            let name = row
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            let head = row
+                .get("head")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if !name.is_empty() {
+                out.push(BranchInfo {
+                    language,
+                    name,
+                    head,
+                });
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn next_slp_id(&self) -> Result<String, ProposalError> {
+        let listed = self.list().await?;
+        let mut max = 0u32;
+        for p in listed {
+            if let Some(rest) = p.meta.id.strip_prefix("SLP-") {
+                if let Ok(n) = rest.parse::<u32>() {
+                    max = max.max(n);
+                }
+            }
+        }
+        Ok(format!("SLP-{:>04}", max + 1))
+    }
+
+    pub async fn register_user(
+        &self,
+        username: &str,
+        password: &str,
+        display_name: Option<&str>,
+    ) -> Result<User, ProposalError> {
+        let username = user::validate_username(username)?.to_string();
+        if self.get_user(&username).await?.is_some() {
+            return Err(ProposalError::Message(format!(
+                "username `{username}` is taken"
+            )));
+        }
+        let hash = user::hash_password(password)?;
+        let role = if self.user_count().await? == 0 {
+            user::Role::Maintainer
+        } else {
+            user::Role::User
+        };
+        let created = chrono::Utc::now().date_naive().to_string();
+        let display = display_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(username.as_str())
+            .to_string();
+        self.db
+            .query(
+                r#"
+                UPSERT type::record('user', $username) CONTENT {
+                    display_name: $display_name,
+                    role: $role,
+                    created: $created,
+                    password_hash: $password_hash
+                }
+                "#,
+            )
+            .bind(("username", username.clone()))
+            .bind(("display_name", display.clone()))
+            .bind(("role", role.as_str()))
+            .bind(("created", created.clone()))
+            .bind(("password_hash", hash))
+            .await
+            .map_err(ProposalError::from_db)?;
+        Ok(User {
+            username,
+            display_name: display,
+            role,
+            created,
+        })
+    }
+
+    pub async fn authenticate(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> Result<User, ProposalError> {
+        let Some(row) = self.get_user(username).await? else {
+            return Err(ProposalError::Message(
+                "invalid username or password".into(),
+            ));
+        };
+        if !user::verify_password(password, &row.password_hash) {
+            return Err(ProposalError::Message(
+                "invalid username or password".into(),
+            ));
+        }
+        Ok(row.into_user())
+    }
+
+    pub(crate) async fn get_user(&self, username: &str) -> Result<Option<UserRow>, ProposalError> {
+        let mut resp = self
+            .db
+            .query(
+                r#"
+                SELECT
+                    meta::id(id) AS username,
+                    display_name,
+                    role,
+                    created,
+                    password_hash
+                FROM type::record('user', $username)
+                "#,
+            )
+            .bind(("username", username.to_string()))
+            .await
+            .map_err(ProposalError::from_db)?;
+        let rows: Vec<serde_json::Value> = resp.take(0).map_err(ProposalError::from_db)?;
+        Ok(decode_rows(rows)?.into_iter().next())
+    }
+
+    pub async fn user_count(&self) -> Result<usize, ProposalError> {
+        self.count_table("user").await
+    }
+
+    pub async fn create_session(&self, username: &str) -> Result<String, ProposalError> {
+        let token = uuid::Uuid::new_v4().to_string();
+        let expires = (chrono::Utc::now() + chrono::Duration::days(30)).to_rfc3339();
+        self.db
+            .query(
+                r#"
+                CREATE type::record('session', $sid) CONTENT {
+                    username: $username,
+                    user: type::record('user', $username),
+                    expires: $expires
+                }
+                "#,
+            )
+            .bind(("sid", token.clone()))
+            .bind(("username", username.to_string()))
+            .bind(("expires", expires))
+            .await
+            .map_err(ProposalError::from_db)?;
+        Ok(token)
+    }
+
+    pub async fn user_for_session(&self, token: &str) -> Result<Option<User>, ProposalError> {
+        if token.is_empty() {
+            return Ok(None);
+        }
+        let mut resp = self
+            .db
+            .query(
+                r#"
+                SELECT username, expires FROM type::record('session', $sid)
+                "#,
+            )
+            .bind(("sid", token.to_string()))
+            .await
+            .map_err(ProposalError::from_db)?;
+        let rows: Vec<serde_json::Value> = resp.take(0).map_err(ProposalError::from_db)?;
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        if let Some(exp) = row.get("expires").and_then(|v| v.as_str()) {
+            if let Ok(when) = chrono::DateTime::parse_from_rfc3339(exp) {
+                if when < chrono::Utc::now() {
+                    let _ = self.delete_session(token).await;
+                    return Ok(None);
+                }
+            }
+        }
+        let username = row
+            .get("username")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        if username.is_empty() {
+            return Ok(None);
+        }
+        Ok(self.get_user(&username).await?.map(UserRow::into_user))
+    }
+
+    pub async fn delete_session(&self, token: &str) -> Result<(), ProposalError> {
+        self.db
+            .query("DELETE type::record('session', $sid)")
+            .bind(("sid", token.to_string()))
+            .await
+            .map_err(ProposalError::from_db)?;
+        Ok(())
     }
 
     #[cfg(test)]

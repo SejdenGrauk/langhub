@@ -39,6 +39,8 @@ DEFINE TABLE IF NOT EXISTS lang SCHEMALESS;
 DEFINE TABLE IF NOT EXISTS language SCHEMALESS;
 DEFINE TABLE IF NOT EXISTS branch SCHEMALESS;
 DEFINE TABLE IF NOT EXISTS snapshot SCHEMALESS;
+DEFINE TABLE IF NOT EXISTS user SCHEMALESS;
+DEFINE TABLE IF NOT EXISTS session SCHEMALESS;
 "#;
 
 /// Rewrite natural-key strings into record links. Idempotent; run on
@@ -74,7 +76,10 @@ UPDATE snapshot SET language_ref = type::record('language', language)
 /// `language` — a language this hub hosts.
 /// `branch` — named line (`main`, experiments) pointing at a snapshot version.
 /// `snapshot` — spec JSON + corpus at one version (source of truth).
+/// `user` — account (password hash never leaves the store).
+/// `session` — web login token → user.
 #[allow(dead_code)]
 pub const TABLES: &[&str] = &[
-    "slp", "revision", "comment", "event", "lang", "language", "branch", "snapshot",
+    "slp", "revision", "comment", "event", "lang", "language", "branch", "snapshot", "user",
+    "session",
 ];

@@ -13,10 +13,24 @@ toml = "0.8"
 thiserror = "2"
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "net", "fs"] }
 surrealdb = { version = "3.2", default-features = false, features = ["kv-mem", "kv-surrealkv", "protocol-ws", "rustls"] }
 dotenvy = "0.15"
+argon2 = "0.5"
+uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+axum = { version = "0.8", features = ["json", "macros"] }
+axum-extra = { version = "0.10", features = ["cookie"] }
+cookie = "0.18"
+tower = { version = "0.5", features = ["util"] }
+tower-http = { version = "0.6", features = ["cors", "fs", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 [[bin]]
 name = "langhub"
 path = "src/bin/langhub.rs"
+
+[[bin]]
+name = "langhub-web"
+path = "src/bin/langhub-web.rs"

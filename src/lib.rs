@@ -4,11 +4,13 @@
 //! language. A prover loads a snapshot and checks it.
 
 mod discussion;
+pub mod http;
 mod hub;
 mod pointer;
 mod rt;
 mod schema;
 pub mod store;
+mod user;
 mod version;
 
 pub mod index;
@@ -20,6 +22,7 @@ pub use discussion::{comment_threads, Comment, CommentOpts, Event, Revision};
 pub use hub::{BranchInfo, LanguageInfo, Snapshot};
 pub use index::{SpecAtom, SpecIndex};
 pub use store::{display_ts, find_config_root, load_dotenv, DbSettings, LinkReport, Store};
+pub use user::{Role, User};
 pub use version::{ChangeClass, LanguageVersion};
 
 use serde::{Deserialize, Serialize};
@@ -239,7 +242,7 @@ pub struct IllItem {
     pub slp: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Proposal {
     pub meta: Meta,
     pub delta: Delta,
@@ -411,6 +414,21 @@ mod tests {
     fn lint_clean_sample() {
         let ps = vec![sample()];
         assert!(lint(&ps).is_empty());
+    }
+
+    #[tokio::test]
+    async fn register_and_login_memory() {
+        let store = Store::open_memory().await.unwrap();
+        let u = store
+            .register_user("alice", "correct-horse", None)
+            .await
+            .unwrap();
+        assert_eq!(u.role, Role::Maintainer);
+        let u2 = store.authenticate("alice", "correct-horse").await.unwrap();
+        assert_eq!(u2.username, "alice");
+        let token = store.create_session("alice").await.unwrap();
+        let from_sess = store.user_for_session(&token).await.unwrap().unwrap();
+        assert_eq!(from_sess.username, "alice");
     }
 
     #[tokio::test]
