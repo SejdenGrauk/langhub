@@ -1,0 +1,8 @@
+# Optional. Prefer `.env` for connection strings and secrets (see .env.example).
+# Values already set in the environment or `.env` win over this file.
+
+[db]
+url = "ws://127.0.0.1:8000"
+namespace = "langhub"
+database = "hub"
+username = "root"

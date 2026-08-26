@@ -1,0 +1,22 @@
+[package]
+name = "langhub"
+version = "0.1.0"
+edition = "2021"
+license = "UNLICENSED"
+publish = false
+description = "Generic language-proposal hub: change packages, snapshots, and branches in SurrealDB."
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+thiserror = "2"
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time"] }
+surrealdb = { version = "3.2", default-features = false, features = ["kv-mem", "kv-surrealkv", "protocol-ws", "rustls"] }
+dotenvy = "0.15"
+
+[[bin]]
+name = "langhub"
+path = "src/bin/langhub.rs"
